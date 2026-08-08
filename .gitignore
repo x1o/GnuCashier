@@ -12,13 +12,19 @@ wheels/
 # macOS
 .DS_Store
 
+# Editor swap files
+*.swp
+
 # Personal import-run notebooks (real paths + financial data in outputs).
 # Dated by year/month; poc.ipynb uses only test fixtures and stays tracked.
 20*.ipynb
 
-# Real financial data — never commit
+# Real financial data — never commit. Match the real book by *prefix*, not by
+# exact name: hand-made safety copies before an import ("Personal.pre-…") don't
+# follow GnuCash's own backup naming and slipped past the old exact-path rule.
+# Test fixtures under books/ are named test-*/export.* and stay tracked.
 imports/
-books/Personal.gnucash
+books/Personal*
 *.backup.gnucash
 
 # Private account mapping (numbers + book paths); ship gnucashier.example.toml
