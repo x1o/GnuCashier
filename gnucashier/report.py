@@ -14,8 +14,10 @@ def format_dry_run(reports: list[Report], plan: Plan,
     add("=" * 70)
     for r in reports:
         add(f"  {r.path}")
-        add(f"    account {r.account}  period {r.period}  "
-            f"{len(r.trades)} trades, {len(r.coupons)} coupons")
+        counts = f"{len(r.trades)} trades, {len(r.coupons)} coupons"
+        if r.amortizations:
+            counts += f", {len(r.amortizations)} amortizations"
+        add(f"    account {r.account}  period {r.period}  {counts}")
     add("")
 
     if plan.commodities:
@@ -41,6 +43,12 @@ def format_dry_run(reports: list[Report], plan: Plan,
         for key, name, _isin in isin_unfillable:
             add(f"  • {key[0]}:{name}")
         add("")
+    if plan.skipped:
+        add(f"⛔ Report activity NOT imported ({len(plan.skipped)}) — "
+            f"the book will not reconcile to the broker's totals:")
+        for s in plan.skipped:
+            add(f"  • {s}")
+        add("")
     if plan.warnings:
         add(f"⚠ Warnings ({len(plan.warnings)}):")
         for w in plan.warnings:
@@ -55,6 +63,7 @@ def format_dry_run(reports: list[Report], plan: Plan,
     add(f"Transactions to import:     {len(plan.transactions)}")
     add(f"Prices to add:              {len(plan.prices)}")
     add(f"Commodities w/o ISIN:       {len(isin_fillable)} fillable, {len(isin_unfillable)} other")
+    add(f"Not imported:               {len(plan.skipped)}")
     add(f"Warnings:                   {len(plan.warnings)}")
     add("")
     return "\n".join(lines)

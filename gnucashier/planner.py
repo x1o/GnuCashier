@@ -12,7 +12,12 @@ from decimal import Decimal
 
 from .bookindex import BookIndex, CommodityKey
 from .brokers import Broker
-from .model import Report, Trade, Coupon
+from .model import Report, Trade, Coupon, Amortization
+
+
+def _qty(d: Decimal) -> str:
+    """Render a quantity without trailing zeros ('196.000000' -> '196')."""
+    return f"{d:f}".rstrip("0").rstrip(".") if "." in f"{d:f}" else f"{d:f}"
 
 
 @dataclass
@@ -66,6 +71,10 @@ class Plan:
     transactions: list[TransactionSpec] = field(default_factory=list)
     prices: list[PriceSpec] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # Report activity the plan deliberately leaves out (as opposed to `warnings`,
+    # which flag things to review about what *is* being imported). Anything here
+    # means the book will not reconcile to the broker's totals.
+    skipped: list[str] = field(default_factory=list)
 
 
 class _Planner:
@@ -131,7 +140,7 @@ class _Planner:
         # instrument is probably already held under a different account/commodity.
         held = self._held_start_qty(report, trade.isin)
         if held:
-            qty = f"{held:f}".rstrip("0").rstrip(".")
+            qty = _qty(held)
             self.plan.warnings.append(
                 f"[{report.account}] new account for a position held at period start "
                 f"(start qty {qty}): {trade.asset} — reconcile: you likely already "
@@ -139,6 +148,24 @@ class _Planner:
                 f"is missing."
             )
         return path
+
+    def _existing_security_account(self, base: str, isin: str, asset: str) -> str | None:
+        """Find the account already holding this instrument — never create one.
+
+        Used for corporate actions on an existing position: booking one against
+        an account we'd have to invent says nothing useful (there'd be no
+        position to adjust), so the caller reports it instead.
+        """
+        key = self.idx.commodity_by_isin(isin) or self.idx.commodity_by_name(asset)
+        if key is None:
+            return None
+        existing = self.idx.find_security_account(base, key)
+        if existing:
+            return existing
+        for path, spec in self._new_accounts.items():
+            if spec.commodity_key == key and path.startswith(base + ":"):
+                return path
+        return None
 
     def _require_account(self, path: str):
         if not self.idx.account_exists(path) and path not in self._new_accounts:
@@ -203,12 +230,58 @@ class _Planner:
             ],
         )
 
+    def _amortization_txn(self, report: Report,
+                          amort: Amortization) -> TransactionSpec | None:
+        """Return of capital: cash up, book value down, quantity unchanged.
+
+        A partial repayment of face value is not income — it hands back part of
+        the principal, so it reduces the cost basis of the position rather than
+        touching any income account. The security split therefore carries value
+        but **zero quantity**: the holder still owns the same number of units,
+        each now worth less.
+        """
+        base = self.broker.subtree_base(report.account, amort.currency)
+        sec_acct = self._existing_security_account(base, amort.isin, amort.asset)
+        if sec_acct is None:
+            self.plan.skipped.append(
+                f"[{report.account}] amortization {amort.op_dt.date()} {amort.amount:.2f} "
+                f"{amort.currency} for {amort.asset} [{amort.isin}]: no account under "
+                f"{base} holds it. Add the position, then re-import."
+            )
+            return None
+        cash_acct = f"{base}:{self.broker.cash_leaf}"
+        self._require_account(cash_acct)
+
+        memo = f"Return of capital {amort.regcode}".strip()
+        if amort.qty:
+            memo += f" ({amort.amount / amort.qty:.2f} × {_qty(amort.qty)})"
+        # The price DB still holds the pre-amortization quote, which now
+        # overstates the position by roughly the repaid amount until refreshed.
+        self.plan.warnings.append(
+            f"[{report.account}] {amort.asset}: face value amortized by "
+            f"{amort.amount:.2f} {amort.currency} — refresh its price "
+            f"(Finance::Quote) so the holding isn't overvalued."
+        )
+        return TransactionSpec(
+            date=amort.op_dt,
+            description=amort.comment,
+            num="",
+            currency=amort.currency,
+            splits=[
+                SplitSpec(cash_acct, value=amort.amount, quantity=amort.amount,
+                          memo=memo),
+                SplitSpec(sec_acct, value=-amort.amount, quantity=Decimal(0),
+                          memo=memo),
+            ],
+        )
+
     def run(self, reports: list[Report]) -> Plan:
         for report in reports:
             for u in report.unknown_ops:
+                why = f" [{u.note}]" if u.note else ""
                 self.plan.warnings.append(
                     f"[{report.account}] unhandled cash operation {u.op_dt.date()} "
-                    f"{u.name!r} {u.comment!r} {u.amount} — NOT imported"
+                    f"{u.name!r} {u.comment!r} {u.amount} — NOT imported{why}"
                 )
             for trade in report.trades:
                 txn = self._trade_txn(report, trade)
@@ -219,6 +292,10 @@ class _Planner:
                 self.plan.transactions.append(txn)
             for coupon in report.coupons:
                 self.plan.transactions.append(self._coupon_txn(report, coupon))
+            for amort in report.amortizations:
+                txn = self._amortization_txn(report, amort)
+                if txn is not None:
+                    self.plan.transactions.append(txn)
         self.plan.prices = [PriceSpec(key, cur, dt, price)
                             for key, (dt, price, cur) in self._latest_price.items()]
         return self.plan

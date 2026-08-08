@@ -51,6 +51,27 @@ class Coupon:
 
 
 @dataclass
+class Amortization:
+    """Partial repayment of a bond's face value ('частичное погашение номинала').
+
+    A return of capital, not income: cash is credited and the position's book
+    value drops by the same amount, while the **quantity held is unchanged** —
+    it is the per-unit face value that falls. Parsers resolve `isin`/`asset`
+    from the report's own holdings snapshot; a row that can't be tied to exactly
+    one holding is surfaced as an `UnknownCashOp` instead of being guessed at.
+    """
+    op_dt: datetime
+    amount: Decimal        # positive; cash credited
+    currency: str
+    comment: str           # e.g. 'частичное погашение номинала <regcode> (облигации ...)'
+    subaccount: str
+    isin: str
+    asset: str             # display name of the holding the ISIN belongs to
+    regcode: str = ""      # issue registration code quoted in the comment
+    qty: Decimal = Decimal(0)   # units held, when unambiguous — for the memo only
+
+
+@dataclass
 class UnknownCashOp:
     """A cash-movement row we don't model yet (surfaced so nothing is dropped)."""
     op_dt: datetime
@@ -58,6 +79,7 @@ class UnknownCashOp:
     comment: str
     amount: Decimal
     subaccount: str
+    note: str = ""         # why it stayed unhandled, when the parser knows
 
 
 @dataclass
@@ -81,6 +103,7 @@ class Report:
     period: str
     trades: list[Trade] = field(default_factory=list)
     coupons: list[Coupon] = field(default_factory=list)
+    amortizations: list[Amortization] = field(default_factory=list)
     unknown_ops: list[UnknownCashOp] = field(default_factory=list)
     holdings: list[Holding] = field(default_factory=list)
     category_by_isin: dict[str, str] = field(default_factory=dict)

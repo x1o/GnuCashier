@@ -11,7 +11,8 @@ from decimal import Decimal
 
 import python_calamine as pc
 
-from ..model import Trade, Coupon, UnknownCashOp, Holding, Report
+from ..model import Trade, Coupon, Amortization, UnknownCashOp, Holding, Report
+from ..textutil import norm_name
 
 # Sheet names (note the leading space on the cash-movement sheet).
 SHEET_TRADES = "Завершенные сделки"
@@ -19,6 +20,18 @@ SHEET_CASH = " Движение ДС"
 SHEET_POSITIONS = "Динамика позиций"
 
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+
+# 'частичное погашение номинала 4B02-18-36442-R-001P (облигации ООО "X") д.ф.15.07.26'
+# Only the *partial* wording is matched: a full redemption at maturity also zeroes
+# the position, so treating it as a partial repayment would leave phantom units.
+# Anything else stays an UnknownCashOp and is reported rather than guessed at.
+AMORTIZATION_RE = re.compile(
+    r"^частичное\s+погашение\s+номинала\s+(?P<regcode>\S+)\s*\((?P<issuer>[^)]*)\)")
+
+# Dropped when comparing the issuer in a comment against a holding's name: the
+# comment says 'облигации ООО "Балтийский лизинг"', the holding is spelled
+# 'Балтийский лизинг ООО БО-П18'.
+_ISSUER_NOISE = {"ОБЛИГАЦИИ", "ООО", "ОАО", "ПАО", "ЗАО", "АО", "АКБ", "БАНК", "КОМПАНИЯ"}
 
 # Position-dynamics section header -> book category (sub-account leaf).
 CATEGORY_BY_SECTION = {
@@ -135,8 +148,68 @@ def _parse_trades(wb, currency_hint: str) -> list[Trade]:
     return trades
 
 
-def _parse_cash(wb, currency_hint: str) -> tuple[list[Coupon], list[UnknownCashOp]]:
+def _issuer_key(issuer: str) -> str:
+    """Normalized issuer name from a comment, minus legal-form/filler tokens."""
+    tokens = [t for t in re.split(r'[\s"«»,]+', issuer) if t]
+    kept = [t for t in tokens if norm_name(t) not in _ISSUER_NOISE]
+    return norm_name("".join(kept))
+
+
+def _regcode_series(regcode: str) -> str:
+    """The issue's series number — '18' in '4B02-18-36442-R-001P'."""
+    parts = regcode.split("-")
+    return parts[1].lstrip("0") if len(parts) > 1 and parts[1].isdigit() else ""
+
+
+def _match_holding(regcode: str, issuer: str, holdings: list[Holding]) -> Holding | None:
+    """Tie a cash-sheet comment to exactly one holding, or give up.
+
+    The comment identifies a bond by registration code + issuer, neither of which
+    is the ISIN or the display name used everywhere else in the report, so this
+    matches on the issuer and requires a *unique* winner. The registration code
+    only breaks ties between bonds of the same issuer — its series number does
+    not reliably equal the one in the display name (e.g. `4B02-17-06757-A-002P`
+    is held as `Полипласт АО П02-БО-16`), so it is never used to match on its own.
+    """
+    key = _issuer_key(issuer)
+    if not key:
+        return None
+    candidates = [h for h in holdings if key in norm_name(h.name)]
+    if len(candidates) > 1:
+        series = _regcode_series(regcode)
+        if series:
+            narrowed = [h for h in candidates if series in norm_name(h.name)]
+            if len(narrowed) == 1:
+                return narrowed[0]
+        return None
+    return candidates[0] if candidates else None
+
+
+def _amortization(row_dt, amount: Decimal, currency: str, comment: str,
+                  subaccount: str, holdings: list[Holding]):
+    """Build an Amortization, or a reason string explaining why we couldn't."""
+    m = AMORTIZATION_RE.match(comment)
+    if not m:
+        return None, ""
+    regcode, issuer = m.group("regcode"), m.group("issuer")
+    holding = _match_holding(regcode, issuer, holdings)
+    if holding is None:
+        return None, (f"bond amortization: no unique holding matches issuer "
+                      f"{issuer!r} / {regcode}")
+    # The per-unit figure is only meaningful when the position didn't change
+    # over the period; otherwise leave it out rather than print a wrong one.
+    qty = holding.end_qty if holding.start_qty == holding.end_qty else Decimal(0)
+    return Amortization(
+        op_dt=row_dt, amount=amount, currency=currency, comment=comment,
+        subaccount=subaccount, isin=holding.isin, asset=holding.name,
+        regcode=regcode, qty=qty,
+    ), ""
+
+
+def _parse_cash(wb, currency_hint: str, holdings: list[Holding]
+                ) -> tuple[list[Coupon], list[Amortization], list[UnknownCashOp]]:
     coupons: list[Coupon] = []
+    amortizations: list[Amortization] = []
     unknown: list[UnknownCashOp] = []
     for row in _rows(wb, SHEET_CASH):
         name = str(_cell(row, 9)).strip()
@@ -162,6 +235,13 @@ def _parse_cash(wb, currency_hint: str) -> tuple[list[Coupon], list[UnknownCashO
                 subaccount=subaccount,
             ))
             continue
+        note = ""
+        if name == "Перевод":
+            amort, note = _amortization(_parse_dt(value), _dec(amount), currency_hint,
+                                        comment, subaccount, holdings)
+            if amort is not None:
+                amortizations.append(amort)
+                continue
         # Anything else (deposits, taxes, dividends, FX, ...) — not modeled yet.
         unknown.append(UnknownCashOp(
             op_dt=_parse_dt(value),
@@ -169,8 +249,9 @@ def _parse_cash(wb, currency_hint: str) -> tuple[list[Coupon], list[UnknownCashO
             comment=comment,
             amount=_dec(amount),
             subaccount=subaccount,
+            note=note,
         ))
-    return coupons, unknown
+    return coupons, amortizations, unknown
 
 
 def _parse_summary(wb) -> dict[str, Decimal]:
@@ -202,7 +283,10 @@ def parse_report(path: str) -> Report:
     currency = tmp_trades[0].currency if tmp_trades else "RUB"
 
     trades = _parse_trades(wb, currency_hint=currency)
-    coupons, unknown = _parse_cash(wb, currency_hint=currency)
+    holdings = _parse_holdings(wb)
+    # Amortization rows name a bond by registration code + issuer only, so the
+    # holdings snapshot is the lookup table that gets them back to an ISIN.
+    coupons, amortizations, unknown = _parse_cash(wb, currency, holdings)
     return Report(
         path=path,
         account=account,
@@ -210,8 +294,9 @@ def parse_report(path: str) -> Report:
         period=period,
         trades=trades,
         coupons=coupons,
+        amortizations=amortizations,
         unknown_ops=unknown,
-        holdings=_parse_holdings(wb),
+        holdings=holdings,
         category_by_isin=categories,
         total_cash_change=summary.get("total_cash_change"),
         coupons_total=summary.get("coupons_total"),

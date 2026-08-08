@@ -8,20 +8,12 @@ Two backends with the same query surface:
 from __future__ import annotations
 
 import gzip
-import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
+from .textutil import norm_name  # re-exported: callers import it from here
+
 CommodityKey = tuple[str, str]  # (namespace, mnemonic)
-
-# Fold Latin homoglyphs to their Cyrillic look-alikes. Broker names and book
-# names mix the two freely (e.g. 'БO-01' with a Latin O, '6P2' vs '6Р2'), which
-# would otherwise defeat name matching and create duplicate commodities.
-_HOMOGLYPH_FOLD = str.maketrans("ABCEHKMOPTXY", "АВСЕНКМОРТХУ")
-
-
-def norm_name(s: str) -> str:
-    return re.sub(r"[^0-9A-ZА-Я]", "", s.upper().translate(_HOMOGLYPH_FOLD))
 
 _NS = {
     "gnc": "http://www.gnucash.org/XML/gnc",

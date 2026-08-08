@@ -3,10 +3,15 @@
 Pure Python (no GnuCash bindings) so it can be run on any machine before
 importing. Verifies, per report:
   * every generated transaction balances to zero;
-  * modeled net cash movement == the broker's 'Итого:' figure;
-  * modeled coupon income == the broker's 'Купоны' figure;
+  * modeled net cash movement == the broker's 'Итого:' figure — this is the
+    catch-all: any cash the plan fails to model shows up as a diff here;
+  * modeled coupon income == the broker's 'Купоны' figure. Amortizations are
+    deliberately excluded: a repayment of face value is a return of capital,
+    so it moves cash without being income (the broker excludes it too, hence
+    'Итого:' − 'Купоны' == the amortized amount);
   * modeled commission == the broker's 'Списано по тарифам Банка' figure;
-  * no unhandled cash operations were dropped.
+  * no unhandled cash operations were dropped, and nothing the parser
+    understood was skipped by the planner.
 """
 from __future__ import annotations
 
@@ -62,6 +67,8 @@ def validate_report(report, idx: BookIndex | None, broker: Broker) -> list[str]:
         )
     if report.unknown_ops:
         problems.append(f"{len(report.unknown_ops)} unhandled cash operation(s) dropped")
+    for s in plan.skipped:
+        problems.append(f"not imported: {s}")
     return problems
 
 

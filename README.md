@@ -15,7 +15,7 @@ maintenance notes, see [docs/DESIGN.md](docs/DESIGN.md).
 
 | Source | Subcommand | Notes |
 |--------|-----------|-------|
-| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades and coupons from Moscow Exchange statements. Bonds, accrued interest, commission. |
+| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades, coupons, and bond amortizations from Moscow Exchange statements. Bonds, accrued interest, commission. |
 | **GnuCash exports** (`.xac` / `.gnucash`, incl. GnuCash Mobile) | `merge` | Merge another GnuCash book into the base book, creating missing accounts/commodities. |
 
 Each source is a parser producing the same normalized model
@@ -114,11 +114,11 @@ a no-op. The importer refuses to run while fillable commodities are missing ISIN
 
 ```
 gnucashier/
-  model.py        normalized Trade/Coupon/Holding/Report
+  model.py        normalized Trade/Coupon/Amortization/Holding/Report
   parsers/alfa.py Alfa .xls/.xlsx report parser (add siblings for new brokers)
   brokers.py      Broker profile + parser registry
   config.py       loads the private layout from gnucashier.toml
-  bookindex.py    read-only book views + homoglyph name folding
+  bookindex.py    read-only book views (name folding lives in textutil.py)
   planner.py      reports + book + broker -> balanced transactions
   importer.py     executes the plan via the GnuCash bindings
   backfill.py     one-time ISIN backfill
