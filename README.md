@@ -15,7 +15,7 @@ maintenance notes, see [docs/DESIGN.md](docs/DESIGN.md).
 
 | Source | Subcommand | Notes |
 |--------|-----------|-------|
-| **Broker reports** (Alfa-Bank / MOEX `.xls`, zipped) | `import` | Trades and coupons from Moscow Exchange statements. Bonds, accrued interest, commission. |
+| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades and coupons from Moscow Exchange statements. Bonds, accrued interest, commission. |
 | **GnuCash exports** (`.xac` / `.gnucash`, incl. GnuCash Mobile) | `merge` | Merge another GnuCash book into the base book, creating missing accounts/commodities. |
 
 Each source is a parser producing the same normalized model
@@ -77,9 +77,9 @@ commodities with ISINs, and `import` aborts while fillable ISINs are missing).
 
 ```bash
 # or the CLI directly (Linux / inside the container):
-gnucashier backfill    <book> <report.zip|.xls ...>                        # one-time
-gnucashier validate    <book> <report.zip|.xls ...>   # pure Python, runs anywhere
-gnucashier import      <book> <report.zip|.xls ...> [--broker alfa] [--config P] [--force]
+gnucashier backfill    <book> <report.zip|.xls|.xlsx ...>                  # one-time
+gnucashier validate    <book> <report.zip|.xls|.xlsx ...>   # pure Python, runs anywhere
+gnucashier import      <book> <report.zip|.xls|.xlsx ...> [--broker alfa] [--config P] [--force]
 gnucashier merge       <book> <export.xac>            # merge a GnuCash book/export (separate)
 ```
 
@@ -115,7 +115,7 @@ a no-op. The importer refuses to run while fillable commodities are missing ISIN
 ```
 gnucashier/
   model.py        normalized Trade/Coupon/Holding/Report
-  parsers/alfa.py Alfa .xls report parser (add siblings for new brokers)
+  parsers/alfa.py Alfa .xls/.xlsx report parser (add siblings for new brokers)
   brokers.py      Broker profile + parser registry
   config.py       loads the private layout from gnucashier.toml
   bookindex.py    read-only book views + homoglyph name folding

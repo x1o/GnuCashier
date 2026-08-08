@@ -2,11 +2,15 @@
 
 Background and rationale behind the importer. For usage, see the [README](../README.md).
 
-## The broker report format (Alfa-Bank / MOEX `.xls`)
+## The broker report format (Alfa-Bank / MOEX `.xls` / `.xlsx`)
 
-Each report is one legacy BIFF `.xls` per brokerage sub-account. Read them with
-`python-calamine` — legacy `.xls` isn't handled by newer `xlrd`/`openpyxl`. The
-five sheets; two carry the data GnuCashier imports:
+Each report is one spreadsheet per brokerage sub-account, zipped. Alfa emitted
+legacy BIFF `.xls` through mid-2026 and switched to `.xlsx` from the
+06.07.26–07.08.26 report onward; the sheet names and column layout are identical
+across both, so `loader.py` accepts either extension and the parser is unchanged.
+Read them with `python-calamine`, which handles both — legacy `.xls` isn't
+handled by newer `xlrd`/`openpyxl`. The five sheets; two carry the data
+GnuCashier imports:
 
 - **`Завершенные сделки`** (Completed trades) — one row per trade. Key columns:
   trade № (exchange id + internal id; the **exchange id** is what the cash sheet
@@ -98,6 +102,10 @@ it with `--broker <name>`. The planner and importer are broker-agnostic; the mod
 
 ## Maintenance / bindings gotchas
 
+- `loader.expand_report_paths` **raises** when a `.zip` contains no recognized
+  report. It used to skip unrecognized members silently, so the `.xls` → `.xlsx`
+  switch surfaced as a successful import of *zero* transactions rather than an
+  error. Widen `REPORT_SUFFIXES` if the broker changes format again.
 - The `gnucash` Python bindings **aren't on PyPI** and the macOS app omits them.
   On Linux install `python3-gnucash`; the uv venv must be created with
   `uv venv --system-site-packages` (a plain venv is isolated →
