@@ -17,6 +17,8 @@ def format_dry_run(reports: list[Report], plan: Plan,
         counts = f"{len(r.trades)} trades, {len(r.coupons)} coupons"
         if r.amortizations:
             counts += f", {len(r.amortizations)} amortizations"
+        if r.redemptions:
+            counts += f", {len(r.redemptions)} redemptions"
         add(f"    account {r.account}  period {r.period}  {counts}")
     add("")
 

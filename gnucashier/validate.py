@@ -5,10 +5,10 @@ importing. Verifies, per report:
   * every generated transaction balances to zero;
   * modeled net cash movement == the broker's 'Итого:' figure — this is the
     catch-all: any cash the plan fails to model shows up as a diff here;
-  * modeled coupon income == the broker's 'Купоны' figure. Amortizations are
-    deliberately excluded: a repayment of face value is a return of capital,
-    so it moves cash without being income (the broker excludes it too, hence
-    'Итого:' − 'Купоны' == the amortized amount);
+  * modeled coupon income == the broker's 'Купоны' figure. Face-value repayments
+    (amortizations and redemptions at maturity) are deliberately excluded: handing
+    back principal is a return of capital, so it moves cash without being income
+    (the broker excludes it too, hence 'Итого:' − 'Купоны' == the repaid amount);
   * modeled commission == the broker's 'Списано по тарифам Банка' figure;
   * no unhandled cash operations were dropped, and nothing the parser
     understood was skipped by the planner.

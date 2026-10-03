@@ -12,7 +12,7 @@ from decimal import Decimal
 
 from .bookindex import BookIndex, CommodityKey
 from .brokers import Broker
-from .model import Report, Trade, Coupon, Amortization
+from .model import Report, Trade, Coupon, Amortization, Redemption
 
 
 def _qty(d: Decimal) -> str:
@@ -32,8 +32,9 @@ class CommoditySpec:
 @dataclass
 class AccountSpec:
     path: str
-    acct_type: str                 # 'STOCK' | 'MUTUAL'
-    commodity_key: CommodityKey
+    acct_type: str                 # 'STOCK' | 'MUTUAL' | 'INCOME'
+    commodity_key: CommodityKey | None   # None for currency-denominated accounts
+    currency: str = ""             # used when commodity_key is None
 
 
 @dataclass
@@ -86,6 +87,11 @@ class _Planner:
         self._new_accounts: dict[str, AccountSpec] = {}
         # latest trade price per commodity, so GnuCash can value the holding
         self._latest_price: dict[CommodityKey, tuple[datetime, Decimal, str]] = {}
+        # running [units, book value, currency] per security account, seeded
+        # from the book and updated as the plan is built — a disposal's cost
+        # basis has to account for everything earlier in the same import, not
+        # just what the book already had.
+        self._positions: dict[str, list] = {}
 
     # ---- instrument resolution ----
     def _category(self, report: Report, trade: Trade) -> str:
@@ -167,6 +173,60 @@ class _Planner:
                 return path
         return None
 
+    # ---- positions and realized P&L ----
+    def _position(self, path: str) -> list:
+        """Mutable [units, book value, value's currency or None if mixed]."""
+        if path not in self._positions:
+            bal = self.idx.balance(path)
+            self._positions[path] = [bal.qty, bal.value, bal.currency]
+        return self._positions[path]
+
+    def _gains_account(self, category: str, currency: str) -> str:
+        """The realized-P&L account for an instrument category, created if new."""
+        path = f"{self.broker.realised_gains_account}:{category}"
+        if not self.idx.account_exists(path) and path not in self._new_accounts:
+            spec = AccountSpec(path, "INCOME", None, currency)
+            self._new_accounts[path] = spec
+            self.plan.accounts.append(spec)
+        return path
+
+    def _pl_split(self, category: str, currency: str, amount: Decimal,
+                  asset: str) -> SplitSpec:
+        """Realized-P&L split; `amount` is basis − proceeds (positive == loss).
+
+        Income accounts are credited with negative values, so a gain (proceeds
+        above basis) naturally lands as a credit and a loss as a debit against
+        the same account.
+        """
+        acct = self._gains_account(category, currency)
+        label = "loss" if amount > 0 else "gain"
+        return SplitSpec(acct, value=amount, quantity=amount,
+                         memo=f"Realized {label} {asset}")
+
+    def _closing_disposal(self, sec_acct: str, units: Decimal,
+                          currency: str) -> tuple[Decimal | None, str]:
+        """(cost basis, reason it was refused) for a position-emptying disposal.
+
+        Realized P&L is only booked when the whole position goes — then the
+        basis is exactly what the account still carries, with no cost-flow
+        assumption (average vs FIFO) to get wrong. A partial sale keeps the
+        current behaviour of taking proceeds out, which parks that slice of the
+        P&L in the account until the position finally closes and this picks it
+        up in full.
+
+        A non-empty reason means this *was* a closing disposal whose basis
+        couldn't be trusted — the caller should say so rather than stay quiet.
+        """
+        held, value, cur = self._position(sec_acct)
+        if held <= 0 or units != held:
+            return None, ""
+        if cur is None and value != 0:
+            return None, ("its history mixes currencies, so the summed book "
+                          "value isn't a cost basis")
+        if cur is not None and cur != currency:
+            return None, f"its cost basis is in {cur}, not {currency}"
+        return value, ""
+
     def _require_account(self, path: str):
         if not self.idx.account_exists(path) and path not in self._new_accounts:
             self.plan.warnings.append(
@@ -191,12 +251,34 @@ class _Planner:
         sign = Decimal(1) if trade.is_buy else Decimal(-1)
         principal, nkd, comm = trade.principal, trade.nkd, trade.commission
 
+        # A sell of the entire position releases the book's cost basis instead
+        # of the proceeds, and the difference is realized P&L.
+        basis, refused = ((None, "") if trade.is_buy else
+                          self._closing_disposal(sec_acct, -trade.qty, trade.currency))
+        sec_value = sign * principal if basis is None else -basis
+        held = self._position(sec_acct)[0]
+        if refused:
+            self.plan.warnings.append(
+                f"[{report.account}] {trade.asset}: position closed but no realized "
+                f"P&L booked — {refused}. The proceeds go out instead; book the "
+                f"gain/loss by hand."
+            )
+        elif not trade.is_buy and -trade.qty > held:
+            self.plan.warnings.append(
+                f"[{report.account}] {trade.asset}: selling {_qty(-trade.qty)} units "
+                f"but the book holds {_qty(held)} — the position will go negative. "
+                f"An earlier buy is probably missing or sits under another account."
+            )
+
         splits = [
-            SplitSpec(sec_acct, value=sign * principal, quantity=trade.qty,
+            SplitSpec(sec_acct, value=sec_value, quantity=trade.qty,
                       memo=f"{trade.trade_id} @ {trade.price}"),
             SplitSpec(cash_acct, value=-(sign * (principal + nkd)) - comm,
                       quantity=-(sign * (principal + nkd)) - comm, memo=trade.trade_id),
         ]
+        if basis is not None and basis != principal:
+            splits.append(self._pl_split(category, trade.currency,
+                                         basis - principal, trade.asset))
         if comm > 0:
             self._require_account(self.broker.commission_account)
             splits.append(SplitSpec(self.broker.commission_account, value=comm, quantity=comm,
@@ -205,6 +287,10 @@ class _Planner:
             self._require_account(self.broker.coupon_account)
             splits.append(SplitSpec(self.broker.coupon_account, value=sign * nkd,
                                     quantity=sign * nkd, memo=f"НКД {trade.asset}"))
+
+        pos = self._position(sec_acct)
+        pos[0] += trade.qty
+        pos[1] += sec_value
 
         action = "Buy" if trade.is_buy else "Sell"
         desc = f"{action} {abs(trade.qty):f} {trade.asset}".replace(".000000", "")
@@ -262,6 +348,9 @@ class _Planner:
             f"{amort.amount:.2f} {amort.currency} — refresh its price "
             f"(Finance::Quote) so the holding isn't overvalued."
         )
+        # Basis drops with no change in units, so a later disposal of this
+        # position must measure its gain against the reduced figure.
+        self._position(sec_acct)[1] -= amort.amount
         return TransactionSpec(
             date=amort.op_dt,
             description=amort.comment,
@@ -275,6 +364,86 @@ class _Planner:
             ],
         )
 
+    def _redemption_txn(self, report: Report,
+                        red: Redemption) -> TransactionSpec | None:
+        """Maturity: the issuer buys the whole position back at par.
+
+        Economically a sell at face value, so it is booked like one — the
+        security split carries both the value and the **full quantity**, taking
+        the holding to zero, and the spread between par and the book's cost
+        basis is realized P&L.
+        """
+        base = self.broker.subtree_base(report.account, red.currency)
+        sec_acct = self._existing_security_account(base, red.isin, red.asset)
+        if sec_acct is None:
+            self.plan.skipped.append(
+                f"[{report.account}] redemption {red.op_dt.date()} {red.amount:.2f} "
+                f"{red.currency} for {red.asset} [{red.isin}]: no account under "
+                f"{base} holds it. Add the position, then re-import."
+            )
+            return None
+        cash_acct = f"{base}:{self.broker.cash_leaf}"
+        self._require_account(cash_acct)
+
+        memo = f"Redemption at maturity {red.regcode}".strip()
+        if red.qty:
+            memo += f" ({red.amount / red.qty:.2f} × {_qty(red.qty)})"
+
+        basis, refused = self._closing_disposal(sec_acct, red.qty, red.currency)
+        splits = [
+            SplitSpec(cash_acct, value=red.amount, quantity=red.amount, memo=memo),
+            SplitSpec(sec_acct, value=-(red.amount if basis is None else basis),
+                      quantity=-red.qty, memo=memo),
+        ]
+        if basis is None:
+            # Either the book doesn't hold what the report says was redeemed
+            # (position split across accounts, never imported, already closed)
+            # or its basis isn't usable — take the proceeds out and say so
+            # rather than invent a figure.
+            why = refused or (f"the book holds "
+                              f"{_qty(self._position(sec_acct)[0])} of the "
+                              f"{_qty(red.qty)} units redeemed")
+            self.plan.warnings.append(
+                f"[{report.account}] {red.asset}: redeemed at maturity but no "
+                f"realized P&L booked — {why}. Reconcile the position by hand."
+            )
+        elif basis != red.amount:
+            category = report.category_by_isin.get(red.isin, "Bonds")
+            splits.append(self._pl_split(category, red.currency,
+                                         basis - red.amount, red.asset))
+
+        pos = self._position(sec_acct)
+        pos[0] -= red.qty
+        pos[1] -= red.amount if basis is None else basis
+
+        return TransactionSpec(
+            date=red.op_dt,
+            description=red.comment,
+            num="",
+            currency=red.currency,
+            splits=splits,
+        )
+
+    def _report_txns(self, report: Report):
+        """Every transaction a report yields, in the order the events happened."""
+        events = (
+            [(t.trade_dt, self._trade_txn, t) for t in report.trades]
+            + [(c.op_dt, self._coupon_txn, c) for c in report.coupons]
+            + [(a.op_dt, self._amortization_txn, a) for a in report.amortizations]
+            + [(r.op_dt, self._redemption_txn, r) for r in report.redemptions]
+        )
+        events.sort(key=lambda e: e[0])
+        for _dt, build, item in events:
+            txn = build(report, item)
+            if txn is None:          # reported in plan.skipped by the builder
+                continue
+            if txn.imbalance() != 0:
+                self.plan.warnings.append(
+                    f"[{report.account}] {txn.description!r} unbalanced by "
+                    f"{txn.imbalance()}"
+                )
+            yield txn
+
     def run(self, reports: list[Report]) -> Plan:
         for report in reports:
             for u in report.unknown_ops:
@@ -283,19 +452,12 @@ class _Planner:
                     f"[{report.account}] unhandled cash operation {u.op_dt.date()} "
                     f"{u.name!r} {u.comment!r} {u.amount} — NOT imported{why}"
                 )
-            for trade in report.trades:
-                txn = self._trade_txn(report, trade)
-                if txn.imbalance() != 0:
-                    self.plan.warnings.append(
-                        f"[{report.account}] trade {trade.trade_id} unbalanced by {txn.imbalance()}"
-                    )
+            # Chronological, because each event shifts the position a later
+            # disposal measures its cost basis against: an amortization that
+            # precedes a sale must already have reduced the basis when the sale
+            # is planned.
+            for txn in self._report_txns(report):
                 self.plan.transactions.append(txn)
-            for coupon in report.coupons:
-                self.plan.transactions.append(self._coupon_txn(report, coupon))
-            for amort in report.amortizations:
-                txn = self._amortization_txn(report, amort)
-                if txn is not None:
-                    self.plan.transactions.append(txn)
         self.plan.prices = [PriceSpec(key, cur, dt, price)
                             for key, (dt, price, cur) in self._latest_price.items()]
         return self.plan

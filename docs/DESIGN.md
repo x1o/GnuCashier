@@ -21,12 +21,14 @@ GnuCashier imports:
 - **` Движение ДС`** (Cash movement — note the leading space) — the authoritative
   cash ledger. Operation types (col `Наименование операции`):
   `Расчеты по сделке {id}` (principal leg = amount − НКД), `НКД по сделке`
-  (accrued-interest leg), `Комиссия по сделке {id}` (commission), `Перевод` +
-  comment `погашение купона …` (**coupon income**), and `Перевод` + comment
-  `частичное погашение номинала …` (**bond amortization**). The tail holds
+  (accrued-interest leg), `Комиссия по сделке {id}` (commission), and `Перевод`
+  + a comment that says which: `погашение купона …` (**coupon income**),
+  `частичное погашение номинала …` (**bond amortization**), or
+  `полное погашение номинала …` (**redemption at maturity**). The tail holds
   control totals: `Итого:` (net cash change), `Купоны` (coupons),
-  `Списано по тарифам Банка` (fees). Amortization has no control-total line of
-  its own — it is exactly `Итого:` − `Купоны` when nothing else moved cash.
+  `Списано по тарифам Банка` (fees). Face-value repayments have no control-total
+  line of their own — together they are exactly `Итого:` − `Купоны` when nothing
+  else moved cash.
 - **`Динамика позиций`** (Position dynamics) — holdings snapshot: per instrument,
   start/end quantity, and section headers giving the instrument class
   (`Валюта`/`Облигации`/`Прочее`/`Акции` → currency/bonds/funds/stocks). Used for
@@ -39,9 +41,10 @@ Reconciliation invariants (checked by `validate`):
 - `principal = amount − НКД`; the clean **per-unit price = principal / |quantity|**
   — robust to amortized bonds (don't assume par = 1000).
 - modeled net cash == `Итого:`; standalone coupon income == `Купоны`;
-  commission == fees. Amortization moves cash without being income, so it counts
-  toward `Итого:` but deliberately not toward `Купоны` — the net-cash check is
-  the catch-all that notices anything the plan failed to model.
+  commission == fees. Face-value repayments (amortization, redemption) move cash
+  without being income, so they count toward `Итого:` but deliberately not toward
+  `Купоны` — the net-cash check is the catch-all that notices anything the plan
+  failed to model.
 - Report periods are **not** clean calendar months and overlap at the edges, so
   there is no automatic de-duplication — pick non-overlapping periods.
 
@@ -64,18 +67,63 @@ Reconciliation invariants (checked by `validate`):
   Note the price DB still holds the pre-amortization quote afterwards (the
   report gives no post-amortization market price), which overvalues the holding
   until Finance::Quote refreshes it — the dry run warns about this.
-  Only the *partial* wording is recognized: a full redemption at maturity also
-  zeroes the position, so treating it as partial would leave phantom units.
+- **One transaction per redemption at maturity** (`полное погашение номинала`) —
+  the issuer buys the whole position back at par, so this is booked like a sell:
+  cash `+amount`, and the security account `−amount` in value with the **full
+  quantity** removed, taking the holding to zero. This is the one place the
+  partial/full distinction matters structurally — a partial repayment must leave
+  the unit count untouched, a full one must clear it, and treating either as the
+  other leaves the position wrong (phantom units, or a cost basis that never
+  unwinds). Quantity comes from the report's holdings snapshot (opening quantity
+  net of the period's trades), and the row is only accepted when the snapshot
+  agrees the position ended at zero. Like any position-closing disposal, the
+  spread between par and the book's cost basis is booked as realized P&L.
 - **A price-DB entry per traded instrument** (clean per-unit price, dated at the
   latest trade). GnuCash values a portfolio from the **price database**, so
   without this, freshly-imported holdings show as ~0 and portfolio totals are far
   too low. Run Finance::Quote afterwards for up-to-date marks.
 - Coupon income and НКД default to a single flat income account; the instrument
   name is in each description so per-bond income stays filterable.
-- Realized gain/loss on sells is **not** booked (reports carry no cost basis); a
-  sell's security value is the proceeds.
+- **Realized P&L on position-closing disposals** — see below.
 - `fraction`/SCU of a security doesn't affect valuation (price = value ÷ quantity
   is fraction-independent).
+
+### Realized gain/loss
+
+Broker reports carry no cost basis, but the **book** does, so the importer takes
+it from there. The catch is the cost-flow convention (average vs FIFO), which
+only bites on *partial* disposals — so P&L is booked exactly when a disposal
+empties the position (a redemption at maturity, or a sell whose quantity equals
+what the book holds). Then the basis is unambiguous: whatever value the account
+still carries. The security split releases that basis instead of the proceeds,
+and the difference goes to `Income:Realised Gains:<category>` — one signed
+account per instrument class, credited for a gain and debited for a loss, so the
+balance is the period's net. (Losses deliberately do **not** go to an expense
+account: realized P&L is one quantity that nets out, and a bond sold at a loss is
+not a cost of living.)
+
+Partial sells keep taking the *proceeds* out, which parks that slice of the P&L
+in the security account — but nothing is lost: it accumulates there and the
+closing disposal picks up the position's whole P&L in one go. The timing is
+lumped at close, the total is right.
+
+Two things this is careful about:
+
+- **Event order.** A disposal's basis depends on everything that came before it,
+  so a report's trades, amortizations and redemptions are planned in
+  *chronological* order rather than list by list, and the planner carries a
+  running position per account (seeded from the book) as it goes.
+- **Currency.** A split's value is denominated in its own transaction's
+  currency, so summing them is only meaningful when an account's history uses
+  one currency throughout. A position bought in USD and sold in RUB has a
+  residual that adds unlike units; the planner refuses to treat that as a basis
+  (and warns), and `sweep-gains` quarantines it for manual handling rather than
+  inventing an FX rate.
+
+Positions closed *before* this existed still hold their residual — zero units,
+non-zero value, invisible because GnuCash values a security account as
+units × price. `gnucashier sweep-gains <book>` lists them and posts one
+correcting transaction each, dated at the position's last activity.
 
 ## Instrument resolution (the hard part)
 
@@ -114,8 +162,9 @@ text by *registration code + issuer* — `частичное погашение 
 4B02-18-36442-R-001P (облигации ООО "Балтийский лизинг")` — and neither field is
 the ISIN or the display name used everywhere else. Coupons don't care (they post
 to one flat income account, with the comment as the description), but an
-amortization has to reach the right **security account**, so the parser maps the
-row back to an ISIN through the report's own `Динамика позиций` snapshot:
+amortization or redemption has to reach the right **security account** (and a
+redemption also needs the quantity), so the parser maps the row back to an ISIN
+through the report's own `Динамика позиций` snapshot:
 
 1. reduce the parenthesized issuer to a normalized key, dropping legal forms and
    filler (`облигации ООО "Балтийский лизинг"` → `БАЛТИЙСКИЙЛИЗИНГ`), and keep
@@ -134,10 +183,11 @@ punts. That is deliberate: a wrong bond silently adjusted is far worse than a
 flagged row, and the failure is loud (`validate` goes red on both the unhandled
 op and the net-cash diff).
 
-The planner additionally **refuses to create** an account for an amortization:
-a return of capital against a position the book doesn't have is meaningless, so
-it lands in the plan's `skipped` list, is shown in the dry run under
-"Report activity NOT imported", and fails `validate`.
+The planner additionally **refuses to create** an account for an amortization or
+a redemption: a repayment against a position the book doesn't have is
+meaningless (there'd be nothing to reduce or zero out), so it lands in the plan's
+`skipped` list, is shown in the dry run under "Report activity NOT imported", and
+fails `validate`.
 
 ## Adding another broker
 
@@ -177,6 +227,6 @@ it with `--broker <name>`. The planner and importer are broker-agnostic; the mod
 
 See the [README](../README.md#layout). In short: `parsers/*` + `model.py` are the
 report side; `bookindex.py` + `brokers.py` + `config.py` resolve against the book;
-`planner.py` turns reports into balanced transactions; `importer.py` / `backfill.py`
-apply them via the bindings; `validate.py` self-checks with no bindings; `cli.py`
-is the unified command.
+`planner.py` turns reports into balanced transactions; `importer.py` /
+`backfill.py` / `sweep.py` apply them via the bindings; `validate.py` self-checks
+with no bindings; `cli.py` is the unified command.

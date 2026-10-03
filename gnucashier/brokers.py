@@ -34,6 +34,11 @@ class Broker:
     broker_root: str                               # subtree whose securities need ISINs
     commission_account: str
     coupon_account: str = "Income:Coupons"         # coupons + accrued interest
+    # Parent of the realized-P&L accounts; the leaf is the instrument category,
+    # e.g. 'Income:Realised Gains:Bonds'. One signed account per category rather
+    # than an income/expense pair: realized P&L is a single quantity that nets
+    # over the period, and a loss is a contra-income, not a cost of living.
+    realised_gains_account: str = "Income:Realised Gains"
     commodity_namespace: str = "MOEX"
     cash_leaf: str = "Cash"
     bond_fraction: int = 1          # bonds trade in whole units

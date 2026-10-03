@@ -11,7 +11,8 @@ from decimal import Decimal
 
 import python_calamine as pc
 
-from ..model import Trade, Coupon, Amortization, UnknownCashOp, Holding, Report
+from ..model import (Trade, Coupon, Amortization, Redemption, UnknownCashOp,
+                     Holding, Report)
 from ..textutil import norm_name
 
 # Sheet names (note the leading space on the cash-movement sheet).
@@ -22,11 +23,14 @@ SHEET_POSITIONS = "Динамика позиций"
 ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
 
 # 'частичное погашение номинала 4B02-18-36442-R-001P (облигации ООО "X") д.ф.15.07.26'
-# Only the *partial* wording is matched: a full redemption at maturity also zeroes
-# the position, so treating it as a partial repayment would leave phantom units.
+# Partial and full repayments are deliberately separate: a partial one leaves the
+# unit count alone (only the per-unit face falls) while a full one at maturity
+# disposes of the whole position, so conflating them would leave phantom units.
 # Anything else stays an UnknownCashOp and is reported rather than guessed at.
 AMORTIZATION_RE = re.compile(
     r"^частичное\s+погашение\s+номинала\s+(?P<regcode>\S+)\s*\((?P<issuer>[^)]*)\)")
+REDEMPTION_RE = re.compile(
+    r"^полное\s+погашение\s+номинала\s+(?P<regcode>\S+)\s*\((?P<issuer>[^)]*)\)")
 
 # Dropped when comparing the issuer in a comment against a holding's name: the
 # comment says 'облигации ООО "Балтийский лизинг"', the holding is spelled
@@ -206,10 +210,44 @@ def _amortization(row_dt, amount: Decimal, currency: str, comment: str,
     ), ""
 
 
-def _parse_cash(wb, currency_hint: str, holdings: list[Holding]
-                ) -> tuple[list[Coupon], list[Amortization], list[UnknownCashOp]]:
+def _redemption(row_dt, amount: Decimal, currency: str, comment: str,
+                subaccount: str, holdings: list[Holding], trades: list[Trade]):
+    """Build a Redemption, or a reason string explaining why we couldn't.
+
+    The repaid quantity is the position outstanding at maturity: the opening
+    quantity plus whatever was traded during the period. The report must agree
+    that the position ended at zero — if it didn't, this row is not the full
+    redemption it claims to be and is better flagged than acted on.
+    """
+    m = REDEMPTION_RE.match(comment)
+    if not m:
+        return None, ""
+    regcode, issuer = m.group("regcode"), m.group("issuer")
+    holding = _match_holding(regcode, issuer, holdings)
+    if holding is None:
+        return None, (f"bond redemption: no unique holding matches issuer "
+                      f"{issuer!r} / {regcode}")
+    if holding.end_qty != 0:
+        return None, (f"bond redemption: {holding.name} did not end the period at "
+                      f"zero (end qty {holding.end_qty})")
+    qty = holding.start_qty + sum((t.qty for t in trades if t.isin == holding.isin),
+                                  Decimal(0))
+    if qty <= 0:
+        return None, (f"bond redemption: no position left to redeem for "
+                      f"{holding.name} (start qty {holding.start_qty}, net of trades {qty})")
+    return Redemption(
+        op_dt=row_dt, amount=amount, currency=currency, comment=comment,
+        subaccount=subaccount, isin=holding.isin, asset=holding.name,
+        regcode=regcode, qty=qty,
+    ), ""
+
+
+def _parse_cash(wb, currency_hint: str, holdings: list[Holding], trades: list[Trade]
+                ) -> tuple[list[Coupon], list[Amortization], list[Redemption],
+                           list[UnknownCashOp]]:
     coupons: list[Coupon] = []
     amortizations: list[Amortization] = []
+    redemptions: list[Redemption] = []
     unknown: list[UnknownCashOp] = []
     for row in _rows(wb, SHEET_CASH):
         name = str(_cell(row, 9)).strip()
@@ -242,6 +280,15 @@ def _parse_cash(wb, currency_hint: str, holdings: list[Holding]
             if amort is not None:
                 amortizations.append(amort)
                 continue
+            # Only when the row wasn't a partial repayment at all — otherwise the
+            # non-matching regex would clear the reason the partial one failed.
+            if not note:
+                redeemed, note = _redemption(_parse_dt(value), _dec(amount),
+                                             currency_hint, comment, subaccount,
+                                             holdings, trades)
+                if redeemed is not None:
+                    redemptions.append(redeemed)
+                    continue
         # Anything else (deposits, taxes, dividends, FX, ...) — not modeled yet.
         unknown.append(UnknownCashOp(
             op_dt=_parse_dt(value),
@@ -251,7 +298,7 @@ def _parse_cash(wb, currency_hint: str, holdings: list[Holding]
             subaccount=subaccount,
             note=note,
         ))
-    return coupons, amortizations, unknown
+    return coupons, amortizations, redemptions, unknown
 
 
 def _parse_summary(wb) -> dict[str, Decimal]:
@@ -284,9 +331,11 @@ def parse_report(path: str) -> Report:
 
     trades = _parse_trades(wb, currency_hint=currency)
     holdings = _parse_holdings(wb)
-    # Amortization rows name a bond by registration code + issuer only, so the
-    # holdings snapshot is the lookup table that gets them back to an ISIN.
-    coupons, amortizations, unknown = _parse_cash(wb, currency, holdings)
+    # Amortization and redemption rows name a bond by registration code + issuer
+    # only, so the holdings snapshot is the lookup table that gets them back to an
+    # ISIN — and, for a redemption, to the quantity being repaid.
+    coupons, amortizations, redemptions, unknown = _parse_cash(
+        wb, currency, holdings, trades)
     return Report(
         path=path,
         account=account,
@@ -295,6 +344,7 @@ def parse_report(path: str) -> Report:
         trades=trades,
         coupons=coupons,
         amortizations=amortizations,
+        redemptions=redemptions,
         unknown_ops=unknown,
         holdings=holdings,
         category_by_isin=categories,

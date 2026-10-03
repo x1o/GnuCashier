@@ -72,6 +72,27 @@ class Amortization:
 
 
 @dataclass
+class Redemption:
+    """Full repayment of a bond's face value at maturity ('полное погашение номинала').
+
+    The issuer buys the whole position back at par, so unlike an `Amortization`
+    this **does** move quantity: cash is credited and the holding goes to zero.
+    Parsers resolve `isin`/`asset`/`qty` from the report's own holdings snapshot —
+    a row that can't be tied to exactly one position the report shows going to
+    zero is surfaced as an `UnknownCashOp` instead of being guessed at.
+    """
+    op_dt: datetime
+    amount: Decimal        # positive; cash credited
+    currency: str
+    comment: str           # e.g. 'полное погашение номинала <regcode> (облигации ...)'
+    subaccount: str
+    isin: str
+    asset: str             # display name of the holding the ISIN belongs to
+    regcode: str = ""      # issue registration code quoted in the comment
+    qty: Decimal = Decimal(0)   # units redeemed — the whole remaining position
+
+
+@dataclass
 class UnknownCashOp:
     """A cash-movement row we don't model yet (surfaced so nothing is dropped)."""
     op_dt: datetime
@@ -104,6 +125,7 @@ class Report:
     trades: list[Trade] = field(default_factory=list)
     coupons: list[Coupon] = field(default_factory=list)
     amortizations: list[Amortization] = field(default_factory=list)
+    redemptions: list[Redemption] = field(default_factory=list)
     unknown_ops: list[UnknownCashOp] = field(default_factory=list)
     holdings: list[Holding] = field(default_factory=list)
     category_by_isin: dict[str, str] = field(default_factory=dict)

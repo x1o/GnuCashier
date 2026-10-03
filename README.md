@@ -15,7 +15,7 @@ maintenance notes, see [docs/DESIGN.md](docs/DESIGN.md).
 
 | Source | Subcommand | Notes |
 |--------|-----------|-------|
-| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades, coupons, and bond amortizations from Moscow Exchange statements. Bonds, accrued interest, commission. |
+| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades, coupons, and bond amortizations/redemptions from Moscow Exchange statements. Bonds, accrued interest, commission. |
 | **GnuCash exports** (`.xac` / `.gnucash`, incl. GnuCash Mobile) | `merge` | Merge another GnuCash book into the base book, creating missing accounts/commodities. |
 
 Each source is a parser producing the same normalized model
@@ -80,6 +80,7 @@ commodities with ISINs, and `import` aborts while fillable ISINs are missing).
 gnucashier backfill    <book> <report.zip|.xls|.xlsx ...>                  # one-time
 gnucashier validate    <book> <report.zip|.xls|.xlsx ...>   # pure Python, runs anywhere
 gnucashier import      <book> <report.zip|.xls|.xlsx ...> [--broker alfa] [--config P] [--force]
+gnucashier sweep-gains <book>                         # one-time, see below
 gnucashier merge       <book> <export.xac>            # merge a GnuCash book/export (separate)
 ```
 
@@ -97,11 +98,32 @@ importer matches by ISIN and never creates duplicates. Run it once; re-running i
 a no-op. The importer refuses to run while fillable commodities are missing ISINs
 (`--force` overrides).
 
+### One-time: `sweep-gains`
+
+Disposals imported before realized-P&L booking existed took the *proceeds* out
+of the security account rather than the cost basis, leaving the difference
+stranded: zero units, non-zero value. GnuCash values a security account as
+units × price, so those residuals show as empty accounts and never reach the
+income statement. `sweep-gains` lists every such position and posts one
+correcting transaction each, dated at the position's last activity, moving the
+residual to `Income:Realised Gains:<category>`. Dry-run → confirm → save, like
+`import`. Positions whose history mixes currencies are listed but skipped —
+their residual sums unlike units and needs an FX rate by hand.
+
 ## How the broker import models trades
 
 - One transaction per trade: security account (units + clean value), cash, the
   commission account, and — for bonds — an `Income:Coupons` split for the accrued
   interest (НКД). One transaction per coupon: cash + `Income:Coupons`.
+- Bond face-value repayments are returns of capital, never income: a *partial*
+  one (`частичное погашение номинала`) drops the position's value and leaves the
+  unit count alone; a *full* one at maturity (`полное погашение номинала`) is
+  booked as a disposal at par, taking the holding to zero.
+- Realized P&L is booked whenever a disposal empties a position, using the
+  book's own cost basis, to `Income:Realised Gains:<category>` (losses as
+  negative income in the same account). Partial sells still take the proceeds
+  out; their P&L accumulates and lands in full when the position closes.
+  `sweep-gains` cleans up positions closed before this existed.
 - Per-unit price is derived as `principal / quantity` (robust to amortized
   bonds); the trade date is the posting date; the instrument name is put in
   descriptions so per-bond income stays filterable under the flat coupon account.
@@ -114,7 +136,7 @@ a no-op. The importer refuses to run while fillable commodities are missing ISIN
 
 ```
 gnucashier/
-  model.py        normalized Trade/Coupon/Amortization/Holding/Report
+  model.py        normalized Trade/Coupon/Amortization/Redemption/Holding/Report
   parsers/alfa.py Alfa .xls/.xlsx report parser (add siblings for new brokers)
   brokers.py      Broker profile + parser registry
   config.py       loads the private layout from gnucashier.toml
@@ -122,6 +144,7 @@ gnucashier/
   planner.py      reports + book + broker -> balanced transactions
   importer.py     executes the plan via the GnuCash bindings
   backfill.py     one-time ISIN backfill
+  sweep.py        one-time realized-P&L sweep (the `sweep-gains` command)
   validate.py     self-check vs. broker control totals (no bindings)
   xac.py          GnuCash-export merger (the `merge` command)
   cli.py          unified `gnucashier` command

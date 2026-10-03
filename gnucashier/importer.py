@@ -11,20 +11,41 @@ import tempfile
 from decimal import Decimal, ROUND_HALF_UP
 
 from gnucash import Session, SessionOpenMode, Account, Transaction, Split, GncNumeric
-from gnucash.gnucash_core_c import ACCT_TYPE_STOCK, ACCT_TYPE_MUTUAL, ACCT_TYPE_ASSET
+from gnucash.gnucash_core_c import (ACCT_TYPE_STOCK, ACCT_TYPE_MUTUAL, ACCT_TYPE_ASSET,
+                                    ACCT_TYPE_INCOME)
 
-from .bookindex import BookIndex, CommodityInfo
+from .bookindex import Balance, BookIndex, CommodityInfo
 from .brokers import Broker
 from .loader import expand_report_paths
 from .model import Report
 from .planner import Plan, build_plan
 
-_ACCT_TYPE = {"STOCK": ACCT_TYPE_STOCK, "MUTUAL": ACCT_TYPE_MUTUAL}
+_ACCT_TYPE = {"STOCK": ACCT_TYPE_STOCK, "MUTUAL": ACCT_TYPE_MUTUAL,
+              "INCOME": ACCT_TYPE_INCOME}
 
 
 def _num(value: Decimal, denom: int) -> GncNumeric:
     scaled = (value * denom).quantize(Decimal(1), rounding=ROUND_HALF_UP)
     return GncNumeric(int(scaled), int(denom))
+
+
+def _dec(gnc_numeric) -> Decimal:
+    """GncNumeric -> exact Decimal (it is a rational, so no float round-trip)."""
+    return Decimal(gnc_numeric.num()) / Decimal(gnc_numeric.denom())
+
+
+def _balance_of(account) -> Balance:
+    """Units, book value and last activity of a security account."""
+    bal = Balance()
+    for split in account.GetSplitList():
+        txn = split.GetParent()
+        bal.qty += _dec(split.GetAmount())
+        bal.value += _dec(split.GetValue())
+        bal.currencies.add(txn.GetCurrency().get_mnemonic())
+        dt = txn.GetDate()
+        if bal.last_dt is None or dt > bal.last_dt:
+            bal.last_dt = dt
+    return bal
 
 
 class BrokerImporter:
@@ -89,6 +110,8 @@ class BrokerImporter:
                 key = (cm.get_namespace(), cm.get_mnemonic())
             if path:
                 idx.add_account(path, str(acc.GetType()), key)
+                if key:
+                    idx.add_balance(path, _balance_of(acc))
             for child in acc.get_children():
                 walk(child)
 
@@ -154,7 +177,8 @@ class BrokerImporter:
                 acc = Account(self.book)
                 acc.SetName(leaf)
                 acc.SetType(_ACCT_TYPE[a.acct_type])
-                acc.SetCommodity(table.lookup(a.commodity_key[0], a.commodity_key[1]))
+                acc.SetCommodity(table.lookup(*a.commodity_key) if a.commodity_key
+                                 else table.lookup("CURRENCY", a.currency))
                 parent.append_child(acc)
                 print(f"  ✓ {a.path}")
 

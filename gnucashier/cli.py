@@ -83,6 +83,19 @@ def prices(book: Book, reports: Reports, broker: BrokerOpt = None, config: Confi
     BrokerImporter(str(book), [str(r) for r in reports], b).run_prices()
 
 
+@app.command("sweep-gains")
+def sweep_gains(book: Book, broker: BrokerOpt = None, config: ConfigOpt = None):
+    """One-time: book realized P&L left stranded on already-closed positions.
+
+    Disposals imported before P&L booking existed took the proceeds out of the
+    security account instead of the cost basis, leaving the difference behind at
+    zero units — invisible in reports and never counted as income.
+    """
+    from . import sweep
+    b = _resolve_broker(broker, config)
+    sweep.run(str(book), b, confirm=True)
+
+
 @app.command()
 def validate(book: Book, reports: Reports, broker: BrokerOpt = None, config: ConfigOpt = None):
     """Check report(s) against the broker's own control totals (no bindings needed)."""
