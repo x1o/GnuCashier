@@ -34,12 +34,13 @@ on macOS; identical on Linux).
 docker build -t gnucashier .        # or let ./gnucashier-docker.sh build on first use
 ```
 
-**Linux (native):** the `gnucash` module isn't on PyPI, so the venv must see the
-system `python3-gnucash` — create it with `--system-site-packages` (a plain
-`uv sync` makes an isolated venv where `import gnucash` fails):
+**Linux (native):** the `gnucash` module isn't on PyPI, so the venv must be built
+**on the distro's own `/usr/bin/python3`** and see its site packages — that
+interpreter is the only one that puts `/usr/lib/python3/dist-packages` (where
+`python3-gnucash` lands) on `sys.path`:
 ```bash
 sudo apt-get install gnucash python3-gnucash
-uv venv --system-site-packages      # venv can see system python3-gnucash
+uv venv --system-site-packages --python /usr/bin/python3
 uv sync                             # install GnuCashier + its PyPI deps (keeps the flag)
 
 # the bindings' shared libs aren't on the default loader path, so export this
@@ -47,9 +48,19 @@ uv sync                             # install GnuCashier + its PyPI deps (keeps 
 export LD_LIBRARY_PATH=/usr/lib/$(uname -m)-linux-gnu/gnucash
 uv run gnucashier backfill <book> <report>
 ```
-If you ever see `ModuleNotFoundError: No module named 'gnucash'`, your `.venv`
-was created isolated — `rm -rf .venv` and redo the `uv venv --system-site-packages`
-step. (Docker sidesteps all of this.)
+`ModuleNotFoundError: No module named 'gnucash'` means the venv isn't sitting on
+the system interpreter. Check which one it was built from:
+```bash
+head -1 .venv/pyvenv.cfg      # want: home = /usr/bin
+```
+A path under `~/.local/share/uv/python/...` is an interpreter **uv downloaded
+itself**, and `--system-site-packages` against one of those exposes nothing — the
+flag is not enough on its own. uv prefers its own builds by default and will
+fetch one whenever no system interpreter satisfies `requires-python`, so a
+distro upgrade that moves `/usr/bin/python3` to a new version can trigger this
+silently. `[tool.uv] python-preference = "only-system"` in `pyproject.toml`
+holds uv to system interpreters; `rm -rf .venv` and redo the `uv venv` step
+above. (Docker sidesteps all of this.)
 
 ## Configure
 

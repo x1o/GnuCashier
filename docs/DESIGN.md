@@ -205,10 +205,19 @@ it with `--broker <name>`. The planner and importer are broker-agnostic; the mod
   error. Widen `REPORT_SUFFIXES` if the broker changes format again.
 - The `gnucash` Python bindings **aren't on PyPI** and the macOS app omits them.
   On Linux install `python3-gnucash`; the uv venv must be created with
-  `uv venv --system-site-packages` (a plain venv is isolated →
-  `ModuleNotFoundError: gnucash`), and `LD_LIBRARY_PATH` must include the gnucash
-  lib dir (`/usr/lib/$(uname -m)-linux-gnu/gnucash`) at run time. The Docker image
+  `uv venv --system-site-packages --python /usr/bin/python3`, and
+  `LD_LIBRARY_PATH` must include the gnucash lib dir
+  (`/usr/lib/$(uname -m)-linux-gnu/gnucash`) at run time. The Docker image
   bundles all of this.
+- `--system-site-packages` alone is **not** enough: it exposes the base
+  interpreter's site packages, and only Debian/Ubuntu's own `python3` puts
+  `/usr/lib/python3/dist-packages` (where `python3-gnucash` lands) on
+  `sys.path`. uv prefers interpreters it downloaded itself, so by default the
+  venv is built on one of those and `import gnucash` fails with the flag set —
+  `head -1 .venv/pyvenv.cfg` shows which. Hence `python-preference =
+  "only-system"` in `[tool.uv]`, and `requires-python` kept as a **range**: an
+  exact pin (it was `==3.12.3`, Ubuntu 24.04's patch version) forces uv to fetch
+  its own build the moment a distro upgrade moves `/usr/bin/python3`.
 - On Ubuntu, `python3-gnucash` does **not** depend on the engine libraries —
   install `gnucash` too (it provides `libgnc-*.so`).
 - GnuCash XML books are **gzip-compressed by default**; the XML reader used by
