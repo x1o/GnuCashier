@@ -8,6 +8,11 @@ Each report is one spreadsheet per brokerage sub-account, zipped. Alfa emitted
 legacy BIFF `.xls` through mid-2026 and switched to `.xlsx` from the
 06.07.26–07.08.26 report onward; the sheet names and column layout are identical
 across both, so `loader.py` accepts either extension and the parser is unchanged.
+The trades sheet's columns are **not** fixed, though: when a period has no bond
+trades (02.11.26–04.12.26, funds only) Alfa drops the `В т.ч. НКД` column and
+everything after it shifts left by two. The parser therefore locates each trade
+column by its header label (`_TRADE_COLUMNS`), with НКД optional (0 when absent),
+and fails naming the column if a required one is missing.
 Read them with `python-calamine`, which handles both — legacy `.xls` isn't
 handled by newer `xlrd`/`openpyxl`. The five sheets; two carry the data
 GnuCashier imports:

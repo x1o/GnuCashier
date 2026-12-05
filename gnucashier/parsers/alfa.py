@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import python_calamine as pc
 
@@ -37,6 +37,26 @@ REDEMPTION_RE = re.compile(
 # 'Балтийский лизинг ООО БО-П18'.
 _ISSUER_NOISE = {"ОБЛИГАЦИИ", "ООО", "ОАО", "ПАО", "ЗАО", "АО", "АКБ", "БАНК", "КОМПАНИЯ"}
 
+# Trades-sheet field -> prefix of its (normalized) header label. Columns are
+# located from the header row, never by position: Alfa drops the 'В т.ч. НКД'
+# column when a period has no bond trades, shifting every column after it.
+_TRADE_COLUMNS = {
+    "trade_id": "№ сделки",
+    "trade_dt": "дата заключен",
+    "settle_dt": "дата расчетов",
+    "isin": "isin",
+    "asset": "актив",
+    "qty": "количество актива",
+    "price": "цена",
+    "amount": "сумма сделки",
+    "nkd": "в т.ч. нкд",
+    "currency": "валюта расчетов",
+    "commission": "комиссия банка",
+    "commission_currency": "валюта комиссии",
+}
+_OPTIONAL_TRADE_COLUMNS = {"nkd"}
+_SUPERSCRIPTS = str.maketrans("", "", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
 # Position-dynamics section header -> book category (sub-account leaf).
 CATEGORY_BY_SECTION = {
     "Облигации": "Bonds",
@@ -52,7 +72,10 @@ def _dec(value) -> Decimal:
         return Decimal(0)
     if isinstance(value, Decimal):
         return value
-    return Decimal(str(value))
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError(f"not a number: {value!r}") from None
 
 
 def _parse_dt(value) -> datetime:
@@ -128,26 +151,56 @@ def _parse_holdings(wb) -> list[Holding]:
     return out
 
 
+def _norm_header(cell) -> str:
+    """'Количество актива⁷,\nшт./грамм' -> 'количество актива, шт./грамм'."""
+    return " ".join(str(cell).translate(_SUPERSCRIPTS).lower().split())
+
+
+def _trade_columns(header) -> dict[str, int]:
+    """Map each trade field to its column index in the trades-sheet header row."""
+    labels = [(i, _norm_header(c)) for i, c in enumerate(header)]
+    cols: dict[str, int] = {}
+    for field, prefix in _TRADE_COLUMNS.items():
+        hits = [i for i, label in labels if label.startswith(prefix)]
+        if len(hits) > 1:
+            raise ValueError(f"trades sheet: header {prefix!r} matches columns {hits}")
+        if hits:
+            cols[field] = hits[0]
+        elif field not in _OPTIONAL_TRADE_COLUMNS:
+            found = [label for _, label in labels if label]
+            raise ValueError(f"trades sheet: no {prefix!r} column in header {found}")
+    return cols
+
+
 def _parse_trades(wb, currency_hint: str) -> list[Trade]:
     trades: list[Trade] = []
+    cols: dict[str, int] | None = None
     for row in _rows(wb, SHEET_TRADES):
-        c4 = str(_cell(row, 4))
-        if not re.match(r"^\d{6,}", c4):
+        if any(_norm_header(c) == _TRADE_COLUMNS["trade_id"] for c in row):
+            cols = _trade_columns(row)
             continue
-        trade_id = c4.split("\n")[0].strip()
+        if cols is None:
+            continue
+
+        def get(field):
+            return _cell(row, cols[field]) if field in cols else ""
+
+        first = str(get("trade_id"))
+        if not re.match(r"^\d{6,}", first):
+            continue
         trades.append(Trade(
-            trade_id=trade_id,
-            trade_dt=_parse_dt(_cell(row, 7)),
-            settle_dt=_parse_dt(_cell(row, 10)),
-            isin=str(_cell(row, 12)).strip(),
-            asset=str(_cell(row, 14)).strip(),
-            qty=_dec(_cell(row, 16)),
-            price=_dec(_cell(row, 18)),
-            amount=_dec(_cell(row, 19)),
-            nkd=_dec(_cell(row, 21)),
-            currency=str(_cell(row, 23)).strip() or currency_hint,
-            commission=_dec(_cell(row, 24)),
-            commission_currency=str(_cell(row, 26)).strip() or currency_hint,
+            trade_id=first.split("\n")[0].strip(),
+            trade_dt=_parse_dt(get("trade_dt")),
+            settle_dt=_parse_dt(get("settle_dt")),
+            isin=str(get("isin")).strip(),
+            asset=str(get("asset")).strip(),
+            qty=_dec(get("qty")),
+            price=_dec(get("price")),
+            amount=_dec(get("amount")),
+            nkd=_dec(get("nkd")),  # absent when the period has no bond trades
+            currency=str(get("currency")).strip() or currency_hint,
+            commission=_dec(get("commission")),
+            commission_currency=str(get("commission_currency")).strip() or currency_hint,
         ))
     return trades
 
