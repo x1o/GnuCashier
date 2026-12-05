@@ -10,7 +10,7 @@ from __future__ import annotations
 import gzip
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from .textutil import norm_name  # re-exported: callers import it from here
@@ -60,6 +60,20 @@ class Balance:
         return next(iter(self.currencies)) if len(self.currencies) == 1 else None
 
 
+@dataclass
+class Posting:
+    """One split on a currency account: enough to recognise an entry made by hand.
+
+    `others` are the account paths of the transaction's other splits, so a
+    caller can tell a bare transfer or tax entry from a trade or coupon that
+    happens to move the same amount on the same day.
+    """
+    date: date
+    value: Decimal
+    description: str
+    others: tuple[str, ...]
+
+
 class BookIndex:
     """In-memory index shared by both backends. Backends populate the maps."""
 
@@ -73,6 +87,8 @@ class BookIndex:
         # account path -> Balance; only populated for security accounts, since
         # that is all the planner needs a cost basis for.
         self._balances: dict[str, Balance] = {}
+        # account path -> splits on it; currency accounts only (see Posting).
+        self._postings: dict[str, list[Posting]] = {}
 
     # ---- population ----
     def add_commodity(self, info: CommodityInfo):
@@ -91,6 +107,9 @@ class BookIndex:
 
     def add_balance(self, path: str, balance: Balance):
         self._balances[path] = balance
+
+    def add_posting(self, path: str, posting: Posting):
+        self._postings.setdefault(path, []).append(posting)
 
     # ---- queries ----
     def commodity_by_isin(self, isin: str) -> CommodityKey | None:
@@ -118,6 +137,14 @@ class BookIndex:
 
     def account_exists(self, path: str) -> bool:
         return path in self._accounts
+
+    def is_security_account(self, path: str) -> bool:
+        """True for an account denominated in a security rather than a currency."""
+        return bool(path in self._accounts and self._accounts[path][1])
+
+    def postings(self, path: str) -> list[Posting]:
+        """Splits on a currency account, in book order (empty if unknown)."""
+        return self._postings.get(path, [])
 
     def balance(self, path: str) -> Balance:
         """Current units/book value of an account (zeroes if unknown)."""
@@ -224,6 +251,7 @@ class XmlBookIndex(BookIndex):
                 self.add_account(p, acct_type, key)
 
         self._read_balances(root, raw, paths)
+        self._read_postings(root, raw, paths)
 
     def _read_balances(self, root, raw, paths):
         """Sum splits per security account — the cost basis of what is held."""
@@ -246,3 +274,20 @@ class XmlBookIndex(BookIndex):
                     bal.last_dt = dt
         for p, bal in acc.items():
             self.add_balance(p, bal)
+
+    def _read_postings(self, root, raw, paths):
+        """Every split on a currency account, with the rest of its transaction."""
+        securities = {guid for guid, (_n, _t, _p, key) in raw.items() if key}
+        for t in root.iter("{http://www.gnucash.org/XML/gnc}transaction"):
+            dt = _parse_ts(t.findtext("trn:date-posted/ts:date", "", _NS))
+            if dt is None:
+                continue
+            splits = [(s.findtext("split:account", "", _NS),
+                       _frac(s.findtext("split:value", "0/1", _NS)))
+                      for s in t.iter("{http://www.gnucash.org/XML/trn}split")]
+            description = t.findtext("trn:description", "", _NS) or ""
+            for i, (guid, value) in enumerate(splits):
+                if guid in securities or guid not in paths:
+                    continue
+                others = tuple(paths.get(g, g) for j, (g, _v) in enumerate(splits) if j != i)
+                self.add_posting(paths[guid], Posting(dt.date(), value, description, others))

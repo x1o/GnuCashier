@@ -69,8 +69,9 @@ def load_broker(name: str, path: str | None = None) -> Broker:
         raise SystemExit(f"Config for broker {name!r} is missing key: {e}")
 
     # Optional overrides.
-    for opt in ("coupon_account", "realised_gains_account", "commodity_namespace",
-                "cash_leaf", "bond_fraction", "default_fraction"):
+    for opt in ("coupon_account", "realised_gains_account", "transfer_account",
+                "tax_account", "commodity_namespace", "cash_leaf", "bond_fraction",
+                "default_fraction"):
         if opt in cfg:
             setattr(broker, opt, cfg[opt])
     return broker

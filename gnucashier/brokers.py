@@ -34,6 +34,11 @@ class Broker:
     broker_root: str                               # subtree whose securities need ISINs
     commission_account: str
     coupon_account: str = "Income:Coupons"         # coupons + accrued interest
+    # Counter-accounts for deposits/withdrawals and for НДФЛ the broker settles.
+    # Either is only posted to when the book doesn't already record the
+    # operation; left unset, such a row is reported for booking by hand.
+    transfer_account: str | None = None
+    tax_account: str | None = None
     # Parent of the realized-P&L accounts; the leaf is the instrument category,
     # e.g. 'Income:Realised Gains:Bonds'. One signed account per category rather
     # than an income/expense pair: realized P&L is a single quantity that nets

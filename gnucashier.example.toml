@@ -12,6 +12,12 @@ coupon_account = "Income:Coupons"
 # P&L on a closed bond position lands in "<this>:Bonds". Losses post to the same
 # account as negative income, so the balance is the period's net.
 realised_gains_account = "Income:Realised Gains"
+# Deposits/withdrawals and the НДФЛ the broker settles are first matched against
+# the book (same cash account, same amount, within 3 days), since the bank side
+# is usually booked already. Only an operation not found there is posted, to
+# these accounts; leave one unset to have such rows reported for booking by hand.
+# transfer_account = "Assets:MyBank:Current Account"
+tax_account = "Expenses:Taxes:Income:MyBroker"
 # Optional overrides (defaults shown):
 # commodity_namespace = "MOEX"
 # cash_leaf = "Cash"

@@ -10,9 +10,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 
-from .bookindex import BookIndex, CommodityKey
+from .bookindex import BookIndex, CommodityKey, Posting
 from .brokers import Broker
-from .model import Report, Trade, Coupon, Amortization, Redemption
+from .model import Report, Trade, Coupon, Amortization, Redemption, Transfer, Tax
+
+# How far apart the report's date and an entry already in the book may be and
+# still be the same deposit, withdrawal or tax payment: a transfer booked from
+# the bank side often lands a day or two off the broker's timestamp.
+MATCH_DAYS = 3
 
 
 def _qty(d: Decimal) -> str:
@@ -66,6 +71,16 @@ class PriceSpec:
 
 
 @dataclass
+class BookedOp:
+    """Report activity the book already records, so it is not imported again."""
+    account_path: str              # the brokerage cash account it moved
+    date: datetime                 # as the report has it
+    amount: Decimal                # signed, as it moved that account
+    description: str               # the report's
+    booked_as: str                 # the book entry it was matched to
+
+
+@dataclass
 class Plan:
     commodities: list[CommoditySpec] = field(default_factory=list)
     accounts: list[AccountSpec] = field(default_factory=list)
@@ -76,6 +91,10 @@ class Plan:
     # which flag things to review about what *is* being imported). Anything here
     # means the book will not reconcile to the broker's totals.
     skipped: list[str] = field(default_factory=list)
+    # Deposits, withdrawals and tax payments found already booked (typically by
+    # hand, from the bank side). They moved the broker's cash all the same, so
+    # `validate` counts them; they are just not posted a second time.
+    already_booked: list[BookedOp] = field(default_factory=list)
 
 
 class _Planner:
@@ -92,6 +111,9 @@ class _Planner:
         # basis has to account for everything earlier in the same import, not
         # just what the book already had.
         self._positions: dict[str, list] = {}
+        # (account path, posting index) of book entries already matched to a
+        # report row, so two equal transfers can't both claim the same one.
+        self._claimed: set[tuple[str, int]] = set()
 
     # ---- instrument resolution ----
     def _category(self, report: Report, trade: Trade) -> str:
@@ -424,6 +446,80 @@ class _Planner:
             splits=splits,
         )
 
+    def _find_booking(self, cash_acct: str, op_dt: datetime,
+                      amount: Decimal) -> Posting | None:
+        """Claim the book entry that already records this cash movement, if any.
+
+        Same account, exact amount, within MATCH_DAYS — the closest such entry
+        wins. Entries touching a security or the coupon account are passed
+        over: those are trades, repayments or coupons, never a transfer or a
+        tax payment that merely matches one in size.
+        """
+        best: tuple[int, int, Posting] | None = None
+        for i, p in enumerate(self.idx.postings(cash_acct)):
+            if p.value != amount or (cash_acct, i) in self._claimed:
+                continue
+            gap = abs((p.date - op_dt.date()).days)
+            if gap > MATCH_DAYS:
+                continue
+            if any(self.idx.is_security_account(o) or o == self.broker.coupon_account
+                   for o in p.others):
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, i, p)
+        if best is None:
+            return None
+        self._claimed.add((cash_acct, best[1]))
+        return best[2]
+
+    def _cash_op_txn(self, report: Report, op: Transfer | Tax, what: str,
+                     counter: str | None, setting: str) -> TransactionSpec | None:
+        """A cash-only operation: matched to the book, posted, or reported.
+
+        The other side of a deposit or withdrawal is a bank account the book
+        usually records already (booked by hand or imported from the bank), so
+        an existing entry is matched first and posting a second copy is the
+        fallback — and only when the config names the account to post against.
+        """
+        base = self.broker.subtree_base(report.account, op.currency)
+        cash_acct = f"{base}:{self.broker.cash_leaf}"
+        hit = self._find_booking(cash_acct, op.op_dt, op.amount)
+        if hit is not None:
+            label = f" {hit.description!r}" if hit.description else ""
+            self.plan.already_booked.append(BookedOp(
+                account_path=cash_acct, date=op.op_dt, amount=op.amount,
+                description=f"{what}: {op.comment}",
+                booked_as=f"{hit.date}{label} ↔ {', '.join(hit.others)}",
+            ))
+            return None
+        if counter is None:
+            self.plan.skipped.append(
+                f"[{report.account}] {what} {op.op_dt.date()} {op.amount:.2f} "
+                f"{op.currency} {op.comment!r}: not in the book. Book it by hand, "
+                f"or set {setting} in the config to have it imported."
+            )
+            return None
+        self._require_account(cash_acct)
+        self._require_account(counter)
+        return TransactionSpec(
+            date=op.op_dt,
+            description=op.comment,
+            num="",
+            currency=op.currency,
+            splits=[
+                SplitSpec(cash_acct, value=op.amount, quantity=op.amount, memo=what),
+                SplitSpec(counter, value=-op.amount, quantity=-op.amount, memo=what),
+            ],
+        )
+
+    def _transfer_txn(self, report: Report, t: Transfer) -> TransactionSpec | None:
+        return self._cash_op_txn(report, t, "deposit" if t.is_deposit else "withdrawal",
+                                 self.broker.transfer_account, "transfer_account")
+
+    def _tax_txn(self, report: Report, t: Tax) -> TransactionSpec | None:
+        return self._cash_op_txn(report, t, "НДФЛ" if t.amount < 0 else "НДФЛ refund",
+                                 self.broker.tax_account, "tax_account")
+
     def _report_txns(self, report: Report):
         """Every transaction a report yields, in the order the events happened."""
         events = (
@@ -431,6 +527,8 @@ class _Planner:
             + [(c.op_dt, self._coupon_txn, c) for c in report.coupons]
             + [(a.op_dt, self._amortization_txn, a) for a in report.amortizations]
             + [(r.op_dt, self._redemption_txn, r) for r in report.redemptions]
+            + [(t.op_dt, self._transfer_txn, t) for t in report.transfers]
+            + [(t.op_dt, self._tax_txn, t) for t in report.taxes]
         )
         events.sort(key=lambda e: e[0])
         for _dt, build, item in events:

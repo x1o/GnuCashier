@@ -15,7 +15,7 @@ maintenance notes, see [docs/DESIGN.md](docs/DESIGN.md).
 
 | Source | Subcommand | Notes |
 |--------|-----------|-------|
-| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades, coupons, and bond amortizations/redemptions from Moscow Exchange statements. Bonds, accrued interest, commission. |
+| **Broker reports** (Alfa-Bank / MOEX `.xls` / `.xlsx`, zipped) | `import` | Trades, coupons, bond amortizations/redemptions, deposits/withdrawals and НДФЛ from Moscow Exchange statements. Bonds, funds, accrued interest, commission. |
 | **GnuCash exports** (`.xac` / `.gnucash`, incl. GnuCash Mobile) | `merge` | Merge another GnuCash book into the base book, creating missing accounts/commodities. |
 
 Each source is a parser producing the same normalized model
@@ -130,6 +130,11 @@ their residual sums unlike units and needs an FX rate by hand.
   one (`частичное погашение номинала`) drops the position's value and leaves the
   unit count alone; a *full* one at maturity (`полное погашение номинала`) is
   booked as a disposal at par, taking the holding to zero.
+- Deposits, withdrawals and НДФЛ are matched against the book first (same
+  brokerage cash account, same amount, within 3 days), because the bank side is
+  usually booked already; a match is listed in the dry run as "already in the
+  book" and not posted again. Unmatched ones post against `transfer_account` /
+  `tax_account` from the config, or are reported for booking by hand when unset.
 - Realized P&L is booked whenever a disposal empties a position, using the
   book's own cost basis, to `Income:Realised Gains:<category>` (losses as
   negative income in the same account). Partial sells still take the proceeds
@@ -147,7 +152,7 @@ their residual sums unlike units and needs an FX rate by hand.
 
 ```
 gnucashier/
-  model.py        normalized Trade/Coupon/Amortization/Redemption/Holding/Report
+  model.py        normalized Trade/Coupon/Amortization/Redemption/Transfer/Tax/Holding/Report
   parsers/alfa.py Alfa .xls/.xlsx report parser (add siblings for new brokers)
   brokers.py      Broker profile + parser registry
   config.py       loads the private layout from gnucashier.toml
@@ -166,8 +171,10 @@ gnucashier/
 - **Backups** are GnuCash's own: each save leaves a timestamped copy of the
   previous version (`<book>.<timestamp>.gnucash`, XML books, per the retain-backup
   setting), so the pre-import state is kept. There's still **no duplicate
-  detection** — importing the same source twice imports it twice; pick
-  non-overlapping periods (broker periods overlap at the edges, e.g. `01.06–04.07`).
+  detection** for trades, coupons or repayments — importing the same source twice
+  imports them twice; pick non-overlapping periods (broker periods overlap at the
+  edges, e.g. `01.06–04.07`). Deposits, withdrawals and tax are matched against
+  the book, so those are not doubled.
 - **Opening balances**: only the period's activity is posted. If a bond held at
   the period start lands in a *new* account (your book tracks it under a different
   name/commodity, or not at all), that account starts from zero — so period sells
@@ -178,7 +185,7 @@ gnucashier/
   security value is the proceeds. A clean per-unit price *is* written to the price
   DB per traded instrument (dated at the trade), so GnuCash can value the holdings;
   run Finance::Quote for up-to-date marks.
-- Unmodeled cash operations (deposits, taxes, dividends, FX) are reported as
-  warnings and skipped, never silently dropped.
+- Unmodeled cash operations (dividends, FX, transfers between sub-accounts, …)
+  are reported as warnings and skipped, never silently dropped.
 - `gnucashier.toml`, `imports/`, and `books/Personal.gnucash` are gitignored —
   keep your real data and account numbers out of the repo.

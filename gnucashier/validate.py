@@ -10,6 +10,8 @@ importing. Verifies, per report:
     back principal is a return of capital, so it moves cash without being income
     (the broker excludes it too, hence 'Итого:' − 'Купоны' == the repaid amount);
   * modeled commission == the broker's 'Списано по тарифам Банка' figure;
+  * deposits, withdrawals and tax payments the book already records count as
+    modeled cash: they moved the broker's cash, they just aren't posted twice;
   * no unhandled cash operations were dropped, and nothing the parser
     understood was skipped by the planner.
 """
@@ -36,6 +38,7 @@ def _cash_and_income(report, idx: BookIndex, broker: Broker):
                 coupons += -s.value        # income credit -> positive income
             elif s.account_path == broker.commission_account:
                 commission += s.value
+    cash += sum((b.amount for b in plan.already_booked), Decimal(0))
     return plan, cash, coupons, commission, unbalanced
 
 

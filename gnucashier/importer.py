@@ -14,7 +14,7 @@ from gnucash import Session, SessionOpenMode, Account, Transaction, Split, GncNu
 from gnucash.gnucash_core_c import (ACCT_TYPE_STOCK, ACCT_TYPE_MUTUAL, ACCT_TYPE_ASSET,
                                     ACCT_TYPE_INCOME)
 
-from .bookindex import Balance, BookIndex, CommodityInfo
+from .bookindex import Balance, BookIndex, CommodityInfo, Posting
 from .brokers import Broker
 from .loader import expand_report_paths
 from .model import Report
@@ -46,6 +46,22 @@ def _balance_of(account) -> Balance:
         if bal.last_dt is None or dt > bal.last_dt:
             bal.last_dt = dt
     return bal
+
+
+def _postings_of(account, path: str, path_of) -> list[Posting]:
+    """Splits on a currency account, each with its transaction's other accounts."""
+    out = []
+    for split in account.GetSplitList():
+        txn = split.GetParent()
+        value = _dec(split.GetValue())
+        # Drop this split from its transaction by (account, value) rather than
+        # by object identity: the bindings hand out a fresh wrapper per call.
+        rest = [(path_of(s.GetAccount()), _dec(s.GetValue())) for s in txn.GetSplitList()]
+        rest.remove((path, value))
+        dt = txn.GetDate()
+        out.append(Posting(dt.date() if hasattr(dt, "date") else dt, value,
+                           txn.GetDescription() or "", tuple(p for p, _v in rest)))
+    return out
 
 
 class BrokerImporter:
@@ -112,6 +128,11 @@ class BrokerImporter:
                 idx.add_account(path, str(acc.GetType()), key)
                 if key:
                     idx.add_balance(path, _balance_of(acc))
+                elif path.startswith(self.broker.broker_root + ":"):
+                    # Only the brokerage cash accounts are ever matched against,
+                    # so the rest of the book is left alone.
+                    for posting in _postings_of(acc, path, self._account_path):
+                        idx.add_posting(path, posting)
             for child in acc.get_children():
                 walk(child)
 

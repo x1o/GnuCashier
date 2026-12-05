@@ -28,8 +28,11 @@ GnuCashier imports:
   `Расчеты по сделке {id}` (principal leg = amount − НКД), `НКД по сделке`
   (accrued-interest leg), `Комиссия по сделке {id}` (commission), and `Перевод`
   + a comment that says which: `погашение купона …` (**coupon income**),
-  `частичное погашение номинала …` (**bond amortization**), or
-  `полное погашение номинала …` (**redemption at maturity**). The tail holds
+  `частичное погашение номинала …` (**bond amortization**),
+  `полное погашение номинала …` (**redemption at maturity**),
+  `из <bank>` with a positive amount (**deposit**), or `Возврат средств по дог. …`
+  with a negative one (**withdrawal**); and `НДФЛ` (**income tax** the broker
+  settles as tax agent, negative; a refund would be positive). The tail holds
   control totals: `Итого:` (net cash change), `Купоны` (coupons),
   `Списано по тарифам Банка` (fees). Face-value repayments have no control-total
   line of their own — together they are exactly `Итого:` − `Купоны` when nothing
@@ -51,7 +54,9 @@ Reconciliation invariants (checked by `validate`):
   `Купоны` — the net-cash check is the catch-all that notices anything the plan
   failed to model.
 - Report periods are **not** clean calendar months and overlap at the edges, so
-  there is no automatic de-duplication — pick non-overlapping periods.
+  there is no automatic de-duplication of trades, coupons or repayments — pick
+  non-overlapping periods. Deposits, withdrawals and tax are the exception (see
+  below): they are matched against the book before anything is posted.
 
 ## Accounting model
 
@@ -83,6 +88,21 @@ Reconciliation invariants (checked by `validate`):
   net of the period's trades), and the row is only accepted when the snapshot
   agrees the position ended at zero. Like any position-closing disposal, the
   spread between par and the book's cost basis is booked as realized P&L.
+- **Deposits, withdrawals and НДФЛ** — cash in or out with one other side: a
+  bank account for a transfer, the tax expense account for НДФЛ. Unlike every
+  other row, these usually reach the book from a *second* source — the transfer
+  is booked from the bank side, by hand or by another import — so posting them
+  blindly would double them. The planner first looks for an entry already on
+  the brokerage cash account with the **same amount within `MATCH_DAYS` (3)**,
+  closest date first, each book entry claimable once. Entries touching a
+  security or the coupon account never match: those are trades, repayments or
+  coupons that merely share the amount. A match goes to the plan's
+  `already_booked` list — shown in the dry run, and counted as modeled cash by
+  `validate`, since the broker's `Итого:` includes it. With no match the row is
+  posted against `transfer_account` / `tax_account` from the config, or, when
+  that is unset, lands in `skipped` and fails `validate`. Because a posted tax
+  entry has exactly this shape, a re-import of the same period matches it rather
+  than posting it again.
 - **A price-DB entry per traded instrument** (clean per-unit price, dated at the
   latest trade). GnuCash values a portfolio from the **price database**, so
   without this, freshly-imported holdings show as ~0 and portfolio totals are far

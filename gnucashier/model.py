@@ -93,6 +93,38 @@ class Redemption:
 
 
 @dataclass
+class Transfer:
+    """Money moved between the brokerage account and the outside world.
+
+    Signed like the cash sheet: positive is a deposit, negative a withdrawal.
+    The other side is usually a bank account the book already records, so the
+    planner looks for an existing booking before creating one.
+    """
+    op_dt: datetime
+    amount: Decimal
+    currency: str
+    comment: str           # e.g. 'из АО "Альфа-Банк"', 'Возврат средств по дог. № …'
+    subaccount: str
+
+    @property
+    def is_deposit(self) -> bool:
+        return self.amount > 0
+
+
+@dataclass
+class Tax:
+    """Income tax (НДФЛ) the broker settled from the account, as tax agent.
+
+    Signed like the cash sheet: negative is tax withheld, positive a refund.
+    """
+    op_dt: datetime
+    amount: Decimal
+    currency: str
+    comment: str           # e.g. 'Погашение обязательств по НДФЛ за 2026 год. …'
+    subaccount: str
+
+
+@dataclass
 class UnknownCashOp:
     """A cash-movement row we don't model yet (surfaced so nothing is dropped)."""
     op_dt: datetime
@@ -126,6 +158,8 @@ class Report:
     coupons: list[Coupon] = field(default_factory=list)
     amortizations: list[Amortization] = field(default_factory=list)
     redemptions: list[Redemption] = field(default_factory=list)
+    transfers: list[Transfer] = field(default_factory=list)
+    taxes: list[Tax] = field(default_factory=list)
     unknown_ops: list[UnknownCashOp] = field(default_factory=list)
     holdings: list[Holding] = field(default_factory=list)
     category_by_isin: dict[str, str] = field(default_factory=dict)

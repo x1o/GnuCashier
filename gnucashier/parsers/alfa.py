@@ -11,8 +11,8 @@ from decimal import Decimal, InvalidOperation
 
 import python_calamine as pc
 
-from ..model import (Trade, Coupon, Amortization, Redemption, UnknownCashOp,
-                     Holding, Report)
+from ..model import (Trade, Coupon, Amortization, Redemption, Transfer, Tax,
+                     UnknownCashOp, Holding, Report)
 from ..textutil import norm_name
 
 # Sheet names (note the leading space on the cash-movement sheet).
@@ -31,6 +31,13 @@ AMORTIZATION_RE = re.compile(
     r"^частичное\s+погашение\s+номинала\s+(?P<regcode>\S+)\s*\((?P<issuer>[^)]*)\)")
 REDEMPTION_RE = re.compile(
     r"^полное\s+погашение\s+номинала\s+(?P<regcode>\S+)\s*\((?P<issuer>[^)]*)\)")
+
+# Money in from a bank ('из АО "Альфа-Банк"') and back out to the client
+# ('Возврат средств по дог. № 9849953 от 05.06.2025. …'). Each is accepted only
+# with the sign it must carry, so a row that reads like one but moves cash the
+# other way stays an UnknownCashOp rather than being booked backwards.
+DEPOSIT_RE = re.compile(r"^из\s")
+WITHDRAWAL_RE = re.compile(r"^Возврат\s+средств\b")
 
 # Dropped when comparing the issuer in a comment against a holding's name: the
 # comment says 'облигации ООО "Балтийский лизинг"', the holding is spelled
@@ -297,10 +304,12 @@ def _redemption(row_dt, amount: Decimal, currency: str, comment: str,
 
 def _parse_cash(wb, currency_hint: str, holdings: list[Holding], trades: list[Trade]
                 ) -> tuple[list[Coupon], list[Amortization], list[Redemption],
-                           list[UnknownCashOp]]:
+                           list[Transfer], list[Tax], list[UnknownCashOp]]:
     coupons: list[Coupon] = []
     amortizations: list[Amortization] = []
     redemptions: list[Redemption] = []
+    transfers: list[Transfer] = []
+    taxes: list[Tax] = []
     unknown: list[UnknownCashOp] = []
     for row in _rows(wb, SHEET_CASH):
         name = str(_cell(row, 9)).strip()
@@ -326,6 +335,25 @@ def _parse_cash(wb, currency_hint: str, holdings: list[Holding], trades: list[Tr
                 subaccount=subaccount,
             ))
             continue
+        if name == "Перевод" and ((amount > 0 and DEPOSIT_RE.match(comment)) or
+                                  (amount < 0 and WITHDRAWAL_RE.match(comment))):
+            transfers.append(Transfer(
+                op_dt=_parse_dt(value),
+                amount=_dec(amount),
+                currency=currency_hint,
+                comment=comment,
+                subaccount=subaccount,
+            ))
+            continue
+        if name == "НДФЛ":
+            taxes.append(Tax(
+                op_dt=_parse_dt(value),
+                amount=_dec(amount),
+                currency=currency_hint,
+                comment=comment,
+                subaccount=subaccount,
+            ))
+            continue
         note = ""
         if name == "Перевод":
             amort, note = _amortization(_parse_dt(value), _dec(amount), currency_hint,
@@ -342,7 +370,7 @@ def _parse_cash(wb, currency_hint: str, holdings: list[Holding], trades: list[Tr
                 if redeemed is not None:
                     redemptions.append(redeemed)
                     continue
-        # Anything else (deposits, taxes, dividends, FX, ...) — not modeled yet.
+        # Anything else (dividends, FX, internal transfers, ...) — not modeled yet.
         unknown.append(UnknownCashOp(
             op_dt=_parse_dt(value),
             name=name,
@@ -351,7 +379,7 @@ def _parse_cash(wb, currency_hint: str, holdings: list[Holding], trades: list[Tr
             subaccount=subaccount,
             note=note,
         ))
-    return coupons, amortizations, redemptions, unknown
+    return coupons, amortizations, redemptions, transfers, taxes, unknown
 
 
 def _parse_summary(wb) -> dict[str, Decimal]:
@@ -387,7 +415,7 @@ def parse_report(path: str) -> Report:
     # Amortization and redemption rows name a bond by registration code + issuer
     # only, so the holdings snapshot is the lookup table that gets them back to an
     # ISIN — and, for a redemption, to the quantity being repaid.
-    coupons, amortizations, redemptions, unknown = _parse_cash(
+    coupons, amortizations, redemptions, transfers, taxes, unknown = _parse_cash(
         wb, currency, holdings, trades)
     return Report(
         path=path,
@@ -398,6 +426,8 @@ def parse_report(path: str) -> Report:
         coupons=coupons,
         amortizations=amortizations,
         redemptions=redemptions,
+        transfers=transfers,
+        taxes=taxes,
         unknown_ops=unknown,
         holdings=holdings,
         category_by_isin=categories,

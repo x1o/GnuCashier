@@ -19,6 +19,10 @@ def format_dry_run(reports: list[Report], plan: Plan,
             counts += f", {len(r.amortizations)} amortizations"
         if r.redemptions:
             counts += f", {len(r.redemptions)} redemptions"
+        if r.transfers:
+            counts += f", {len(r.transfers)} deposits/withdrawals"
+        if r.taxes:
+            counts += f", {len(r.taxes)} tax payments"
         add(f"    account {r.account}  period {r.period}  {counts}")
     add("")
 
@@ -51,6 +55,12 @@ def format_dry_run(reports: list[Report], plan: Plan,
         for s in plan.skipped:
             add(f"  • {s}")
         add("")
+    if plan.already_booked:
+        add(f"Already in the book — not imported again ({len(plan.already_booked)}):")
+        for b in plan.already_booked:
+            add(f"  • {b.date.date()} {b.amount:.2f} {b.description}")
+            add(f"      matches {b.booked_as}")
+        add("")
     if plan.warnings:
         add(f"⚠ Warnings ({len(plan.warnings)}):")
         for w in plan.warnings:
@@ -65,6 +75,7 @@ def format_dry_run(reports: list[Report], plan: Plan,
     add(f"Transactions to import:     {len(plan.transactions)}")
     add(f"Prices to add:              {len(plan.prices)}")
     add(f"Commodities w/o ISIN:       {len(isin_fillable)} fillable, {len(isin_unfillable)} other")
+    add(f"Already in the book:        {len(plan.already_booked)}")
     add(f"Not imported:               {len(plan.skipped)}")
     add(f"Warnings:                   {len(plan.warnings)}")
     add("")
